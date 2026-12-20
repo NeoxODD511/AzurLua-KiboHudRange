@@ -5,20 +5,22 @@ local mod={manages_status=true}
 local worldType
 local applied=false
 local records={}
-local aoi_records={}
 local tracked={}
 local tracked_order={}
 local tracked_dirty=false
 local elapsed=0
+local ui_elapsed=0
 local last_status_msg=nil
 local overlay_env=nil
 local overlay_installed=false
 local daily_loaded=false
 local current_day=nil
-local last_overlay_text=nil
+local last_sync_sig=nil
 local last_f9=false
+local last_lbtn=false
 
 local VK_F9=0x78
+local VK_LBUTTON=0x01
 
 local MAP_NAMES={
   [100]='图1·新芽森林',
@@ -59,18 +61,6 @@ local function calc_dist(a,b)
   return math.sqrt(dx*dx+dy*dy+dz*dz)
 end
 
-local function calc_dir8(from,to)
-  if not from or not to then return '' end
-  local dx,dz=to.x-from.x,to.z-from.z
-  if math.abs(dx)<1 and math.abs(dz)<1 then return '脚下' end
-  -- atan(dx, dz): 0=正北(+z), 90=正东(+x), 180=正南(-z), -90=正西(-x)
-  local deg=math.deg(math.atan(dx,dz))
-  if deg<0 then deg=deg+360 end
-  local dirs={'正北','东北','正东','东南','正南','西南','正西','西北'}
-  local idx=(math.floor((deg+22.5)/45)%8)+1
-  return dirs[idx]
-end
-
 local function short_name(dn)
   if type(dn)~='string' or dn=='' then return '闪光奇波' end
   local head=dn:match('^([^%-]+)')
@@ -95,7 +85,7 @@ local function get_map_info(g)
       local ok3,v3=pcall(g.get,as,'_curSubAreaId'); if ok3 and type(v3)=='number' then subAreaId=v3 end
     end
   end
-  return mapId,probePos,sceneId,areaId,subAreaId,aoi
+  return mapId,probePos,sceneId,areaId,subAreaId
 end
 
 local function lookup_server_info(g,worldMapId)
@@ -160,51 +150,27 @@ local function classify_target(g,worldMapId)
   return true,nil
 end
 
-local function apply_aoi_tweaks(ctx,g,aoi,meters)
-  if not aoi then return end
-  local ok_qt,qt=pcall(g.get,aoi,'m_AOIQuadTree')
-  if not ok_qt or not qt then return end
-  local k=key_of(g,qt)
-  local rec=aoi_records[k]
-  if not rec then
-    local ok_h,ih=pcall(g.get,qt,'m_InvisibleHeight')
-    local ok_r,ar=pcall(g.get,qt,'m_AlwaysShowCheckRange')
-    rec={
-      obj=qt,
-      inv_h=(ok_h and type(ih)=='number') and ih or 100,
-      always_r=(ok_r and type(ar)=='number') and ar or 1024,
-    }
-    aoi_records[k]=rec
-  end
-  local target_h=2000
-  local target_r=math.floor(meters)
-  local ok_ch,cur_h=pcall(g.get,qt,'m_InvisibleHeight')
-  if ok_ch and type(cur_h)=='number' and cur_h<target_h then
-    pcall(g.set,qt,'m_InvisibleHeight',target_h)
-  end
-  local ok_cr,cur_r=pcall(g.get,qt,'m_AlwaysShowCheckRange')
-  if ok_cr and type(cur_r)=='number' and cur_r<target_r then
-    pcall(g.set,qt,'m_AlwaysShowCheckRange',target_r)
-  end
-end
-
 local function count_shiny()
-  local n=0
+  local total,caught=0,0
   for _,tid in ipairs(tracked_order) do
     local it=tracked[tid]
-    if it and it.isShiny then n=n+1 end
+    if it and it.isShiny then
+      total=total+1
+      if it.caught then caught=caught+1 end
+    end
   end
-  return n
+  return total,caught
 end
 
 local function write_tracker_file(ctx)
   local shiny_by_map,boss_list,map_keys={},{},{}
-  local shiny_total=0
+  local shiny_total,caught_total=0,0
   for _,tid in ipairs(tracked_order) do
     local it=tracked[tid]
     if it then
       if it.isShiny then
         shiny_total=shiny_total+1
+        if it.caught then caught_total=caught_total+1 end
         if not shiny_by_map[it.mapId] then
           shiny_by_map[it.mapId]={}
           map_keys[#map_keys+1]=it.mapId
@@ -219,8 +185,8 @@ local function write_tracker_file(ctx)
 
   local lines={}
   lines[#lines+1]='============================================================'
-  lines[#lines+1]='  蓝色星原：本次上线闪光奇波自动追踪记录 (已自动过滤头目)'
-  lines[#lines+1]='  闪光奇波: '..tostring(shiny_total)..' 只 | 已过滤头目/气息: '..tostring(#boss_list)..' 个'
+  lines[#lines+1]='  蓝色星原：当日闪光奇波自动追踪记录 (v0.3.0)'
+  lines[#lines+1]=string.format('  闪光奇波: %d 只 (已抓 %d 只) | 已过滤头目: %d 个',shiny_total,caught_total,#boss_list)
   lines[#lines+1]='============================================================'
 
   for _,mid in ipairs(map_keys) do
@@ -229,20 +195,19 @@ local function write_tracker_file(ctx)
     lines[#lines+1]=''
     lines[#lines+1]='['..mname..'] 闪光奇波 共 '..tostring(#list)..' 只:'
     for idx,it in ipairs(list) do
-      local dstr=it.dist and string.format('%.0fm',it.dist) or '未知'
+      local ctag=it.caught and '[✓已抓]' or '[ 闪光 ]'
       local nstr=it.name and ('名称='..it.name..' | ') or '名称=未贴脸加载 | '
       local tstr=(it.specialType~=nil) and ('Type='..tostring(it.specialType)..' | ') or ''
       lines[#lines+1]=string.format(
-        '  #%d [闪光] %s%sWorldMapId=%s | BriefId=%s | 坐标=%s | 区域(Area=%s/Sub=%s) | 发现距离=%s | 玩家坐标=%s',
-        idx,nstr,tstr,tostring(it.worldMapId),tostring(it.briefId or '?'),
-        fmt_pos(it.pos),tostring(it.areaId),tostring(it.subAreaId),dstr,fmt_pos(it.playerPos)
+        '  #%d %s %s%sWorldMapId=%s | BriefId=%s | 坐标=%s',
+        idx,ctag,nstr,tstr,tostring(it.worldMapId),tostring(it.briefId or '?'),fmt_pos(it.pos)
       )
     end
   end
 
   if shiny_total==0 then
     lines[#lines+1]=''
-    lines[#lines+1]='（本次上线暂未扫描到闪光奇波）'
+    lines[#lines+1]='（当日暂未扫描到闪光奇波）'
   end
 
   if #boss_list>0 then
@@ -273,7 +238,8 @@ local function serialize_daily()
         tostring(it.worldMapId or 0),
         tostring(it.briefId or ''),
         tostring(it.specialType or ''),
-        px,py,pz,nm
+        px,py,pz,nm,
+        it.caught and '1' or '0'
       },'|')
     end
   end
@@ -316,6 +282,7 @@ local function load_daily_cache(ctx,g)
             briefId=tonumber(f[3]),
             specialType=tonumber(f[4]),
             isShiny=true,
+            caught=(f[9]=='1'),
             name=(f[8] and f[8]~='') and f[8] or nil,
             entityId=0,
             pos=pos,
@@ -333,6 +300,7 @@ local function load_daily_cache(ctx,g)
   end
   if restored>0 then
     tracked_dirty=true
+    last_sync_sig=nil
     ctx.log(string.format('[DAILY_CACHE] 已从当日存档(%s)恢复 %d 只闪光记录',tostring(current_day),restored))
   end
 end
@@ -348,7 +316,7 @@ local function ensure_overlay(ctx,g)
   local ok_run,err=pcall(bridge.execute,g,overlay_env,overlay_src,'@AZML/kibo.overlay.init')
   if ok_run then
     overlay_installed=true
-    ctx.log('[OVERLAY] 游戏内悬浮面板初始化成功 (F9 显隐)')
+    ctx.log('[OVERLAY] v0.3.0 悬浮面板 + 3D常驻标 + 大地图范围圈已初始化 (F9 显隐)')
     load_daily_cache(ctx,g)
     return true
   else
@@ -357,41 +325,49 @@ local function ensure_overlay(ctx,g)
   end
 end
 
-local function update_overlay(ctx,g,mapId,probePos,live_set,meters)
-  if not ensure_overlay(ctx,g) then return end
-  local mname=MAP_NAMES[mapId] or ('Map'..tostring(mapId))
-  local lines={}
-  lines[#lines+1]=string.format('<color=#7DD3FC><b>★ 闪光追踪 [%s]</b></color>  <color=#94A3B8>F9显隐 | %dm</color>',mname,meters)
-  local shown=0
-  for _,tid in ipairs(tracked_order) do
-    local it=tracked[tid]
-    if it and it.isShiny and it.mapId==mapId then
-      shown=shown+1
-      if shown<=8 then
-        local isLive=live_set[tid]==true
-        local dot=isLive and '<color=#4ADE80>●</color>' or '<color=#FB923C>○</color>'
-        local tag=isLive and '<color=#4ADE80>[可见]</color>' or '<color=#FB923C>[记忆]</color>'
-        local d=calc_dist(probePos,it.pos)
-        local dir=calc_dir8(probePos,it.pos)
-        local dstr=d and string.format('%s %dm',dir,math.floor(d/5+0.5)*5) or '距离未知'
-        local pstr=it.pos and string.format('(%.0f, %.0f)',it.pos.x,it.pos.z) or '(?)'
-        lines[#lines+1]=string.format('%s <b>%s</b>  <color=#FDE047>%s</color>  <color=#CBD5E1>%s</color> %s',dot,short_name(it.name),dstr,pstr,tag)
+local function poll_caught_changes(ctx,g)
+  if not overlay_installed or not overlay_env then return end
+  local ok,res=pcall(bridge.execute,g,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); return o and o.popCaughtChanges() or ""','@AZML/kibo.caught.poll')
+  if not ok or not res or type(res[1])~='string' or res[1]=='' then return end
+  for entry in res[1]:gmatch('[^;]+') do
+    local tid,val=entry:match('^([^=]+)=([01])$')
+    if tid and tracked[tid] then
+      local c=(val=='1')
+      if tracked[tid].caught~=c then
+        tracked[tid].caught=c
+        tracked_dirty=true
+        last_sync_sig=nil
+        ctx.log('[CAUGHT_TOGGLE] '..tid..' -> '..tostring(c))
       end
     end
   end
-  if shown==0 then
-    lines[#lines+1]='<color=#94A3B8>当前地图暂未记录到闪光（踩点自动记忆）</color>'
-  elseif shown>8 then
-    lines[#lines+1]=string.format('<color=#94A3B8>...其余 %d 只见 kibo_records.txt</color>',shown-8)
-  end
-  local text=table.concat(lines,'\n')
-  if text~=last_overlay_text then
-    last_overlay_text=text
-    local code=string.format('local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); if not o then return "no_o" end local ok,r=pcall(o.update,%q,%d); return tostring(ok)..":"..tostring(r)',text,#lines)
-    local ok_u,res_u=pcall(bridge.execute,g,overlay_env,code,'@AZML/kibo.overlay.upd')
-    if not ok_u or (res_u and tostring(res_u[1]):sub(1,4)~='true') then
-      ctx.log('[OVERLAY_UPD] ok='..tostring(ok_u)..' res='..tostring(ok_u and res_u and res_u[1] or res_u))
+end
+
+local function sync_overlay_items(ctx,g,mapId,live_set,meters)
+  if not ensure_overlay(ctx,g) then return end
+  local rows={}
+  for _,tid in ipairs(tracked_order) do
+    local it=tracked[tid]
+    if it and it.isShiny then
+      local px=it.pos and string.format('%.1f',it.pos.x) or ''
+      local py=it.pos and string.format('%.1f',it.pos.y) or ''
+      local pz=it.pos and string.format('%.1f',it.pos.z) or ''
+      local nm=short_name(it.name):gsub('[|\r\n]','')
+      rows[#rows+1]=table.concat({
+        tid,
+        tostring(it.mapId),
+        live_set[tid] and '1' or '0',
+        it.caught and '1' or '0',
+        px,py,pz,nm
+      },'|')
     end
+  end
+  local payload=table.concat(rows,'\n')
+  local sig=tostring(mapId)..'|'..tostring(meters)..'|'..payload
+  if sig~=last_sync_sig then
+    last_sync_sig=sig
+    local code=string.format('local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); return o and o.syncItems(%d,%d,%q) or false',mapId,meters,payload)
+    pcall(bridge.execute,g,overlay_env,code,'@AZML/kibo.overlay.sync')
   end
 end
 
@@ -417,66 +393,66 @@ local function scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
       local ok_v,tgt=pcall(g.invoke,kv,'get_Value',{})
       if ok_k and wmId and ok_v and tgt then
         local srvPos,sType,cId,srvMapId=lookup_server_info(g,wmId)
-        -- 切图瞬间 AOI.m_MapId 可能慢半拍：优先使用服务端对象自带的真实 mapId，若两者冲突则跳过本次过渡帧
         local realMapId=(srvMapId and srvMapId>0) and srvMapId or mapId
         if not (srvMapId and srvMapId>0 and mapId>0 and srvMapId~=mapId) then
-        local tid=tostring(realMapId)..':'..tostring(wmId)
-        local isShiny,briefId=classify_target(g,wmId)
-        if sType~=nil and sType>0 then isShiny=true end
-        if isShiny then
-          shiny_live=shiny_live+1
-          live_set[tid]=true
-        end
-        local ok_eid,eid=pcall(g.get,tgt,'EntityId')
-        local ok_hrp,hrp=pcall(g.get,tgt,'HasRefreshPosition')
-        local pos=nil
-        if ok_hrp and hrp==true then
-          local ok_rp,rp=pcall(g.get,tgt,'RefreshPosition')
-          if ok_rp and rp then pos=read_vec3(g,rp) end
-        end
-        if not pos then pos=srvPos end
-        local kiboName=lookup_entity_name(g,tgt)
-        local dist=calc_dist(probePos,pos)
-
-        local existing=tracked[tid]
-        if not existing then
-          existing={
-            mapId=realMapId,
-            worldMapId=wmId,
-            briefId=briefId,
-            isShiny=isShiny,
-            name=kiboName,
-            specialType=sType,
-            colorfulId=cId,
-            entityId=(ok_eid and type(eid)=='number') and eid or 0,
-            pos=pos,
-            playerPos=probePos,
-            sceneId=sceneId,
-            areaId=areaId,
-            subAreaId=subAreaId,
-            dist=dist
-          }
-          tracked[tid]=existing
-          tracked_order[#tracked_order+1]=tid
-          tracked_dirty=true
-          ctx.log(string.format(
-            '[%s] map=%s wmId=%s brief=%s name=%s type=%s pos=%s dist=%s',
-            isShiny and 'SHINY_FOUND' or 'BOSS_FILTERED',
-            tostring(realMapId),tostring(wmId),tostring(briefId or 'nil'),
-            tostring(kiboName or '?'),tostring(sType or '?'),
-            fmt_pos(pos),dist and string.format('%.0fm',dist) or '?'
-          ))
-        else
-          local changed=false
-          if (not existing.pos) and pos then existing.pos=pos; existing.dist=dist; changed=true end
-          if (not existing.name) and kiboName then
-            existing.name=kiboName; changed=true
-            ctx.log('[SHINY_NAME] '..tid..' -> '..kiboName)
+          local tid=tostring(realMapId)..':'..tostring(wmId)
+          local isShiny,briefId=classify_target(g,wmId)
+          if sType~=nil and sType>0 then isShiny=true end
+          if isShiny then
+            shiny_live=shiny_live+1
+            live_set[tid]=true
           end
-          if (existing.specialType==nil) and sType~=nil then existing.specialType=sType; changed=true end
-          if (existing.entityId==0) and ok_eid and type(eid)=='number' and eid>0 then existing.entityId=eid; changed=true end
-          if changed then tracked_dirty=true end
-        end
+          local ok_eid,eid=pcall(g.get,tgt,'EntityId')
+          local ok_hrp,hrp=pcall(g.get,tgt,'HasRefreshPosition')
+          local pos=nil
+          if ok_hrp and hrp==true then
+            local ok_rp,rp=pcall(g.get,tgt,'RefreshPosition')
+            if ok_rp and rp then pos=read_vec3(g,rp) end
+          end
+          if not pos then pos=srvPos end
+          local kiboName=lookup_entity_name(g,tgt)
+          local dist=calc_dist(probePos,pos)
+
+          local existing=tracked[tid]
+          if not existing then
+            existing={
+              mapId=realMapId,
+              worldMapId=wmId,
+              briefId=briefId,
+              isShiny=isShiny,
+              caught=false,
+              name=kiboName,
+              specialType=sType,
+              colorfulId=cId,
+              entityId=(ok_eid and type(eid)=='number') and eid or 0,
+              pos=pos,
+              playerPos=probePos,
+              sceneId=sceneId,
+              areaId=areaId,
+              subAreaId=subAreaId,
+              dist=dist
+            }
+            tracked[tid]=existing
+            tracked_order[#tracked_order+1]=tid
+            tracked_dirty=true
+            ctx.log(string.format(
+              '[%s] map=%s wmId=%s brief=%s name=%s type=%s pos=%s dist=%s',
+              isShiny and 'SHINY_FOUND' or 'BOSS_FILTERED',
+              tostring(realMapId),tostring(wmId),tostring(briefId or 'nil'),
+              tostring(kiboName or '?'),tostring(sType or '?'),
+              fmt_pos(pos),dist and string.format('%.0fm',dist) or '?'
+            ))
+          else
+            local changed=false
+            if (not existing.pos) and pos then existing.pos=pos; existing.dist=dist; changed=true end
+            if (not existing.name) and kiboName then
+              existing.name=kiboName; changed=true
+              ctx.log('[SHINY_NAME] '..tid..' -> '..kiboName)
+            end
+            if (existing.specialType==nil) and sType~=nil then existing.specialType=sType; changed=true end
+            if (existing.entityId==0) and ok_eid and type(eid)=='number' and eid>0 then existing.entityId=eid; changed=true end
+            if changed then tracked_dirty=true end
+          end
         end
       end
     end
@@ -486,25 +462,38 @@ local function scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
 end
 
 function mod.on_start(ctx)
-  worldType=nil;applied=false;records={};aoi_records={}
+  worldType=nil;applied=false;records={}
   tracked={};tracked_order={};tracked_dirty=true
-  elapsed=0;last_status_msg=nil
-  overlay_env=nil;overlay_installed=false;daily_loaded=false;current_day=nil;last_overlay_text=nil;last_f9=false
+  elapsed=0;ui_elapsed=0;last_status_msg=nil
+  overlay_env=nil;overlay_installed=false;daily_loaded=false;current_day=nil;last_sync_sig=nil;last_f9=false;last_lbtn=false
   write_tracker_file(ctx)
 end
 
 function mod.on_tick(ctx,dt)
-  -- F9 快捷键切换游戏内浮窗显隐（实时响应，不等 0.5s）
   if overlay_installed and overlay_env then
     local down=ctx.key_down and ctx.key_down(VK_F9)==true or false
     if down and not last_f9 then
       pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); if o then o.toggle() end','@AZML/kibo.overlay.tog')
     end
     last_f9=down
+
+    local ldown=ctx.key_down and ctx.key_down(VK_LBUTTON)==true or false
+    if ldown and not last_lbtn then
+      pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); if o then o.handleClick() end','@AZML/kibo.overlay.clk')
+    end
+    last_lbtn=ldown
   end
 
   if not ctx.world_ready() then return end
-  elapsed=elapsed+math.min(dt,1)
+  local dts=math.min(dt,1)
+  if overlay_installed and overlay_env then
+    ui_elapsed=ui_elapsed+dts
+    if ui_elapsed>=0.12 then
+      ui_elapsed=0
+      pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); if o then o.tick() end','@AZML/kibo.overlay.tick')
+    end
+  end
+  elapsed=elapsed+dts
   if elapsed<1.0 then return end
   elapsed=0
 
@@ -532,8 +521,9 @@ function mod.on_tick(ctx,dt)
 
   local mapId,probePos,sceneId,areaId,subAreaId=get_map_info(g)
   ensure_overlay(ctx,g)
+  poll_caught_changes(ctx,g)
   local shiny_live,live_set=scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
-  update_overlay(ctx,g,mapId,probePos,live_set,meters)
+  sync_overlay_items(ctx,g,mapId,live_set,meters)
 
   if tracked_dirty then
     tracked_dirty=false
@@ -541,7 +531,8 @@ function mod.on_tick(ctx,dt)
     save_daily_cache(ctx,g)
   end
 
-  local msg=string.format('视距 %dm｜闪光 %d 只｜当前可见 %d',meters,count_shiny(),shiny_live)
+  local total,caught=count_shiny()
+  local msg=string.format('视距 %dm｜闪光 %d 只（已抓 %d）｜可见 %d',meters,total,caught,shiny_live)
   if not applied or msg~=last_status_msg then
     applied=true
     last_status_msg=msg
@@ -554,16 +545,12 @@ function mod.on_stop(ctx)
   if overlay_installed and overlay_env then
     pcall(bridge.execute,g,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); if o then o.dispose() end','@AZML/kibo.overlay.stop')
   end
-  overlay_installed=false;overlay_env=nil;last_overlay_text=nil
+  overlay_installed=false;overlay_env=nil;last_sync_sig=nil
   for _,r in pairs(records) do
     pcall(g.set,r.obj,'m_MainScreenOuterDistanceSqr',r.outer)
     pcall(g.set,r.obj,'m_MainScreenHudDistanceSqr',r.hud)
   end
-  for _,r in pairs(aoi_records) do
-    pcall(g.set,r.obj,'m_InvisibleHeight',r.inv_h)
-    pcall(g.set,r.obj,'m_AlwaysShowCheckRange',r.always_r)
-  end
-  records={};aoi_records={};applied=false;last_status_msg=nil
+  records={};applied=false;last_status_msg=nil
   return true
 end
 
