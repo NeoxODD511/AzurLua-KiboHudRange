@@ -99,19 +99,21 @@ local function get_map_info(g)
 end
 
 local function lookup_server_info(g,worldMapId)
-  local pos,specialType,colorfulId=nil,nil,nil
+  local pos,specialType,colorfulId,srvMapId=nil,nil,nil,nil
   local ok_s,svc=pcall(g.invoke,worldType,'get_service',{})
-  if not ok_s or not svc then return pos,specialType,colorfulId end
+  if not ok_s or not svc then return pos,specialType,colorfulId,srvMapId end
   local ok_m,ms=pcall(g.get,svc,'map')
-  if not ok_m or not ms then return pos,specialType,colorfulId end
+  if not ok_m or not ms then return pos,specialType,colorfulId,srvMapId end
   local ok_srv,srv=pcall(g.get,ms,'m_Server')
-  if not ok_srv or not srv then return pos,specialType,colorfulId end
+  if not ok_srv or not srv then return pos,specialType,colorfulId,srvMapId end
   local ok_osd,osd=pcall(g.get,srv,'m_ObjectServerDatas')
-  if not ok_osd or not osd then return pos,specialType,colorfulId end
+  if not ok_osd or not osd then return pos,specialType,colorfulId,srvMapId end
   local ok_has,has=pcall(g.invoke,osd,'ContainsKey',{'System.Int32'},worldMapId)
-  if not ok_has or has~=true then return pos,specialType,colorfulId end
+  if not ok_has or has~=true then return pos,specialType,colorfulId,srvMapId end
   local ok_item,item=pcall(g.invoke,osd,'get_Item',{'System.Int32'},worldMapId)
-  if not ok_item or not item then return pos,specialType,colorfulId end
+  if not ok_item or not item then return pos,specialType,colorfulId,srvMapId end
+  local ok_mid,mid=pcall(g.get,item,'mapId')
+  if ok_mid and type(mid)=='number' and mid>0 then srvMapId=mid end
   local ok_hb,hb=pcall(g.get,item,'hasBornPositionSet')
   if ok_hb and hb==true then
     local ok_bp,bp=pcall(g.get,item,'bornPosition')
@@ -123,8 +125,12 @@ local function lookup_server_info(g,worldMapId)
     if ok_st and type(st)=='number' then specialType=st end
     local ok_ci,ci=pcall(g.get,sd,'<ColorfulId>k__BackingField')
     if ok_ci and type(ci)=='number' then colorfulId=ci end
+    if not srvMapId then
+      local ok_sm,sm=pcall(g.get,sd,'mapId')
+      if ok_sm and type(sm)=='number' and sm>0 then srvMapId=sm end
+    end
   end
-  return pos,specialType,colorfulId
+  return pos,specialType,colorfulId,srvMapId
 end
 
 local function lookup_entity_name(g,tgt)
@@ -410,8 +416,11 @@ local function scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
       local ok_k,wmId=pcall(g.invoke,kv,'get_Key',{})
       local ok_v,tgt=pcall(g.invoke,kv,'get_Value',{})
       if ok_k and wmId and ok_v and tgt then
-        local tid=tostring(mapId)..':'..tostring(wmId)
-        local srvPos,sType,cId=lookup_server_info(g,wmId)
+        local srvPos,sType,cId,srvMapId=lookup_server_info(g,wmId)
+        -- 切图瞬间 AOI.m_MapId 可能慢半拍：优先使用服务端对象自带的真实 mapId，若两者冲突则跳过本次过渡帧
+        local realMapId=(srvMapId and srvMapId>0) and srvMapId or mapId
+        if not (srvMapId and srvMapId>0 and mapId>0 and srvMapId~=mapId) then
+        local tid=tostring(realMapId)..':'..tostring(wmId)
         local isShiny,briefId=classify_target(g,wmId)
         if sType~=nil and sType>0 then isShiny=true end
         if isShiny then
@@ -432,7 +441,7 @@ local function scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
         local existing=tracked[tid]
         if not existing then
           existing={
-            mapId=mapId,
+            mapId=realMapId,
             worldMapId=wmId,
             briefId=briefId,
             isShiny=isShiny,
@@ -453,7 +462,7 @@ local function scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
           ctx.log(string.format(
             '[%s] map=%s wmId=%s brief=%s name=%s type=%s pos=%s dist=%s',
             isShiny and 'SHINY_FOUND' or 'BOSS_FILTERED',
-            tostring(mapId),tostring(wmId),tostring(briefId or 'nil'),
+            tostring(realMapId),tostring(wmId),tostring(briefId or 'nil'),
             tostring(kiboName or '?'),tostring(sType or '?'),
             fmt_pos(pos),dist and string.format('%.0fm',dist) or '?'
           ))
@@ -467,6 +476,7 @@ local function scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
           if (existing.specialType==nil) and sType~=nil then existing.specialType=sType; changed=true end
           if (existing.entityId==0) and ok_eid and type(eid)=='number' and eid>0 then existing.entityId=eid; changed=true end
           if changed then tracked_dirty=true end
+        end
         end
       end
     end
