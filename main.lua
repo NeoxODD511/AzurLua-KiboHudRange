@@ -13,14 +13,22 @@ local ui_elapsed=0
 local last_status_msg=nil
 local overlay_env=nil
 local overlay_installed=false
+local overlay_visible=true
 local daily_loaded=false
 local current_day=nil
 local last_sync_sig=nil
 local last_f9=false
 local last_lbtn=false
+local last_mkey=false
+local bigmap_active=false
+local has_memory_shiny=false
+local last_panel_pos=nil
 
 local VK_F9=0x78
 local VK_LBUTTON=0x01
+local VK_MENU=0x12
+local VK_M=0x4D
+local VK_ESCAPE=0x1B
 
 local MAP_NAMES={
   [100]='图1·新芽森林',
@@ -465,7 +473,8 @@ function mod.on_start(ctx)
   worldType=nil;applied=false;records={}
   tracked={};tracked_order={};tracked_dirty=true
   elapsed=0;ui_elapsed=0;last_status_msg=nil
-  overlay_env=nil;overlay_installed=false;daily_loaded=false;current_day=nil;last_sync_sig=nil;last_f9=false;last_lbtn=false
+  overlay_env=nil;overlay_installed=false;overlay_visible=true;daily_loaded=false;current_day=nil;last_sync_sig=nil
+  last_f9=false;last_lbtn=false;last_mkey=false;bigmap_active=false;has_memory_shiny=false;last_panel_pos=nil
   write_tracker_file(ctx)
 end
 
@@ -473,26 +482,60 @@ function mod.on_tick(ctx,dt)
   if overlay_installed and overlay_env then
     local down=ctx.key_down and ctx.key_down(VK_F9)==true or false
     if down and not last_f9 then
+      overlay_visible=not overlay_visible
       pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); if o then o.toggle() end','@AZML/kibo.overlay.tog')
     end
     last_f9=down
 
+    -- 按 M 开关大地图时才激活大地图刷新，平时 0 轮询
+    local mdown=ctx.key_down and ctx.key_down(VK_M)==true or false
+    if mdown and not last_mkey then
+      bigmap_active=not bigmap_active
+      ui_elapsed=1.0
+    end
+    last_mkey=mdown
+    if bigmap_active and ctx.key_down and ctx.key_down(VK_ESCAPE)==true then
+      bigmap_active=false
+    end
+
+    -- 仅在按住 Alt 或大地图打开时才响应左键打钩，平时战斗狂点左键 0 DoString 开销
     local ldown=ctx.key_down and ctx.key_down(VK_LBUTTON)==true or false
     if ldown and not last_lbtn then
-      pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); if o then o.handleClick() end','@AZML/kibo.overlay.clk')
+      local altDown=ctx.key_down and ctx.key_down(VK_MENU)==true or false
+      if altDown or bigmap_active then
+        local ok_c,res_c=pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); return o and o.handleClick() or false','@AZML/kibo.overlay.clk')
+        if ok_c and res_c and res_c[1]==true then
+          poll_caught_changes(ctx,ctx.game)
+          if tracked_dirty then
+            tracked_dirty=false
+            write_tracker_file(ctx)
+            save_daily_cache(ctx,ctx.game)
+          end
+        end
+      end
     end
     last_lbtn=ldown
   end
 
-  if not ctx.world_ready() then return end
+  if not ctx.world_ready() then
+    bigmap_active=false
+    return
+  end
   local dts=math.min(dt,1)
-  if overlay_installed and overlay_env then
+
+  -- 按需驱动：仅在面板可见且(有未抓[记忆]闪光需要3D指路 或 大地图打开)时才调用 tick；平时 0 DoString 零卡顿
+  if overlay_installed and overlay_env and overlay_visible and (has_memory_shiny or bigmap_active) then
     ui_elapsed=ui_elapsed+dts
-    if ui_elapsed>=0.12 then
+    local interval=bigmap_active and 0.35 or 0.22
+    if ui_elapsed>=interval then
       ui_elapsed=0
-      pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); if o then o.tick() end','@AZML/kibo.overlay.tick')
+      local ok_t,res_t=pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); return o and o.tick() or false','@AZML/kibo.overlay.tick')
+      if ok_t and res_t and res_t[1]==false and bigmap_active then
+        bigmap_active=false
+      end
     end
   end
+
   elapsed=elapsed+dts
   if elapsed<1.0 then return end
   elapsed=0
@@ -521,9 +564,31 @@ function mod.on_tick(ctx,dt)
 
   local mapId,probePos,sceneId,areaId,subAreaId=get_map_info(g)
   ensure_overlay(ctx,g)
-  poll_caught_changes(ctx,g)
   local shiny_live,live_set=scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
   sync_overlay_items(ctx,g,mapId,live_set,meters)
+
+  -- 检查当前地图是否还有未抓且处于[记忆]状态的闪光（决定是否需要开启3D标刷新）
+  local need3d=false
+  local hasAnyInMap=false
+  for _,tid in ipairs(tracked_order) do
+    local it=tracked[tid]
+    if it and it.isShiny and it.mapId==mapId then
+      hasAnyInMap=true
+      if (not it.caught) and (not live_set[tid]) then
+        need3d=true
+      end
+    end
+  end
+  has_memory_shiny=need3d
+
+  -- 仅当当前地图有闪光且玩家移动超过 6 米时才刷新一次面板距离（平时原地不动 0 调用）
+  if hasAnyInMap and probePos and overlay_installed and overlay_env and (not bigmap_active) then
+    local moved=(not last_panel_pos) or (calc_dist(last_panel_pos,probePos) or 0)>=6.0
+    if moved then
+      last_panel_pos={x=probePos.x,y=probePos.y,z=probePos.z}
+      pcall(bridge.execute,g,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); if o then o.refreshPanel() end','@AZML/kibo.overlay.ref')
+    end
+  end
 
   if tracked_dirty then
     tracked_dirty=false

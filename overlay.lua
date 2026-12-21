@@ -669,15 +669,15 @@ function state.toggle()
   return state.setVisible(not state.visible)
 end
 
--- 由 main.lua 在 world_ready() 时按需节流调用，加载/切图期间 0 执行、0 Canvas 重建
+-- 由 main.lua 在需要时按需调用，返回 bigOpen 供 main.lua 自动关闭轮询，平时 0 开销
 function state.tick()
-  if state.disposed or not state.visible then return end
-  if not ensureUI() then return end
+  if state.disposed or not state.visible then return false end
+  if not ensureUI() then return false end
   local now=U.Time.realtimeSinceStartupAsDouble
   local bigOpen,page=isBigMapOpen()
   update3DMarkers(bigOpen)
   if bigOpen then
-    if now-state.lastMapTick>=0.20 then
+    if now-state.lastMapTick>=0.25 then
       state.lastMapTick=now
       updateBigMapMarkers(true,page)
     end
@@ -687,11 +687,8 @@ function state.tick()
         if alive(m.go) and m.go.activeSelf then m.go:SetActive(false) end
       end
     end
-    if now-state.lastPanelTick>=0.80 then
-      state.lastPanelTick=now
-      state.refreshPanel()
-    end
   end
+  return bigOpen
 end
 
 function state.dispose()
