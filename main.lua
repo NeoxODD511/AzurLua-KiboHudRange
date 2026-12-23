@@ -27,6 +27,8 @@ local bigmap_active=false
 local bigmap_grace=0
 local has_memory_shiny=false
 local last_panel_pos=nil
+local last_seen_map_id=0
+local map_switch_cooldown=0
 
 local VK_F9=0x78
 local VK_LBUTTON=0x01
@@ -99,19 +101,20 @@ local function get_map_info(g)
 end
 
 local function lookup_server_info(g,worldMapId)
-  local pos,specialType,colorfulId,srvMapId=nil,nil,nil,nil
+  local pos,specialType,colorfulId,srvMapId,hasSrv=nil,nil,nil,nil,false
   local ok_s,svc=pcall(g.invoke,worldType,'get_service',{})
-  if not ok_s or not svc then return pos,specialType,colorfulId,srvMapId end
+  if not ok_s or not svc then return pos,specialType,colorfulId,srvMapId,hasSrv end
   local ok_m,ms=pcall(g.get,svc,'map')
-  if not ok_m or not ms then return pos,specialType,colorfulId,srvMapId end
+  if not ok_m or not ms then return pos,specialType,colorfulId,srvMapId,hasSrv end
   local ok_srv,srv=pcall(g.get,ms,'m_Server')
-  if not ok_srv or not srv then return pos,specialType,colorfulId,srvMapId end
+  if not ok_srv or not srv then return pos,specialType,colorfulId,srvMapId,hasSrv end
   local ok_osd,osd=pcall(g.get,srv,'m_ObjectServerDatas')
-  if not ok_osd or not osd then return pos,specialType,colorfulId,srvMapId end
+  if not ok_osd or not osd then return pos,specialType,colorfulId,srvMapId,hasSrv end
   local ok_has,has=pcall(g.invoke,osd,'ContainsKey',{'System.Int32'},worldMapId)
-  if not ok_has or has~=true then return pos,specialType,colorfulId,srvMapId end
+  if not ok_has or has~=true then return pos,specialType,colorfulId,srvMapId,hasSrv end
   local ok_item,item=pcall(g.invoke,osd,'get_Item',{'System.Int32'},worldMapId)
-  if not ok_item or not item then return pos,specialType,colorfulId,srvMapId end
+  if not ok_item or not item then return pos,specialType,colorfulId,srvMapId,hasSrv end
+  hasSrv=true
   local ok_mid,mid=pcall(g.get,item,'mapId')
   if ok_mid and type(mid)=='number' and mid>0 then srvMapId=mid end
   local ok_hb,hb=pcall(g.get,item,'hasBornPositionSet')
@@ -130,7 +133,17 @@ local function lookup_server_info(g,worldMapId)
       if ok_sm and type(sm)=='number' and sm>0 then srvMapId=sm end
     end
   end
-  return pos,specialType,colorfulId,srvMapId
+  return pos,specialType,colorfulId,srvMapId,hasSrv
+end
+
+local function exists_in_other_map(wmId,curMapId)
+  for _,tid in ipairs(tracked_order) do
+    local it=tracked[tid]
+    if it and it.worldMapId==wmId and it.mapId~=curMapId then
+      return true
+    end
+  end
+  return false
 end
 
 local function lookup_entity_name(g,tgt)
@@ -195,7 +208,7 @@ local function write_tracker_file(ctx)
 
   local lines={}
   lines[#lines+1]='============================================================'
-  lines[#lines+1]='  蓝色星原：当日闪光奇波自动追踪记录 (v0.3.3)'
+  lines[#lines+1]='  蓝色星原：当日闪光奇波自动追踪记录 (v0.3.4)'
   lines[#lines+1]=string.format('  闪光奇波: %d 只 (已抓 %d 只) | 已过滤头目: %d 个',shiny_total,caught_total,#boss_list)
   lines[#lines+1]='============================================================'
 
@@ -402,9 +415,12 @@ local function scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
       local ok_k,wmId=pcall(g.invoke,kv,'get_Key',{})
       local ok_v,tgt=pcall(g.invoke,kv,'get_Value',{})
       if ok_k and wmId and ok_v and tgt then
-        local srvPos,sType,cId,srvMapId=lookup_server_info(g,wmId)
+        local srvPos,sType,cId,srvMapId,hasSrv=lookup_server_info(g,wmId)
         local realMapId=(srvMapId and srvMapId>0) and srvMapId or mapId
-        if not (srvMapId and srvMapId>0 and mapId>0 and srvMapId~=mapId) then
+        -- 三重防跨图串台：1) srvMapId 必须匹配当前 mapId；2) 当前图服务端对象表必须存在该 wmId；3) 已归属其他地图的 wmId 禁止重复写入
+        local crossMap=(srvMapId and srvMapId>0 and mapId>0 and srvMapId~=mapId)
+        local ghostFromPrev=(not hasSrv) or exists_in_other_map(wmId,realMapId)
+        if (not crossMap) and (not ghostFromPrev) then
           local tid=tostring(realMapId)..':'..tostring(wmId)
           local isShiny,briefId=classify_target(g,wmId)
           if sType~=nil and sType>0 then isShiny=true end
@@ -477,6 +493,7 @@ function mod.on_start(ctx)
   elapsed=0;ui_elapsed=0;cursor_elapsed=0;last_cursor_vis=false;last_status_msg=nil
   overlay_env=nil;overlay_installed=false;overlay_visible=true;daily_loaded=false;current_day=nil;last_sync_sig=nil
   last_f9=false;last_lbtn=false;last_mkey=false;bigmap_active=false;bigmap_grace=0;has_memory_shiny=false;last_panel_pos=nil
+  last_seen_map_id=0;map_switch_cooldown=0
   write_tracker_file(ctx)
 end
 
@@ -588,6 +605,17 @@ function mod.on_tick(ctx,dt)
   local mapId,probePos,sceneId,areaId,subAreaId=get_map_info(g)
   ensure_overlay(ctx,g)
 
+  -- 切图冷却保护：检测到 mapId 切换后的前 3 秒跳过目标扫描，等待旧图 HUD 残留彻底清空
+  if mapId>0 and mapId~=last_seen_map_id then
+    if last_seen_map_id>0 then
+      map_switch_cooldown=3.0
+    end
+    last_seen_map_id=mapId
+  end
+  if map_switch_cooldown>0 then
+    map_switch_cooldown=math.max(0,map_switch_cooldown-1.0)
+  end
+
   -- 统计当前地图已记录闪光与未打钩数量：若当前地图已有记录且已全部打钩，则停止目标扫描检测，彻底 0 负担
   local map_total,map_uncaught=0,0
   for _,tid in ipairs(tracked_order) do
@@ -599,7 +627,7 @@ function mod.on_tick(ctx,dt)
   end
 
   local shiny_live,live_set=0,{}
-  if map_total==0 or map_uncaught>0 then
+  if map_switch_cooldown<=0 and (map_total==0 or map_uncaught>0) then
     shiny_live,live_set=scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
   end
   sync_overlay_items(ctx,g,mapId,live_set,meters)
