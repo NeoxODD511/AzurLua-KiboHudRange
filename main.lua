@@ -11,6 +11,8 @@ local tracked_order={}
 local tracked_dirty=false
 local elapsed=0
 local ui_elapsed=0
+local cursor_elapsed=0
+local last_cursor_vis=false
 local last_status_msg=nil
 local overlay_env=nil
 local overlay_installed=false
@@ -85,7 +87,7 @@ local function short_name(dn)
 end
 
 local function get_map_info(g)
-  local mapId,probePos,sceneId,areaId,subAreaId=0,nil,0,0,0
+  local mapId,probePos=0,nil
   local ok_aoi,aoi=pcall(g.invoke,worldType,'get_AOI',{})
   if ok_aoi and aoi then
     local ok_m,mid=pcall(g.get,aoi,'m_MapId')
@@ -93,16 +95,7 @@ local function get_map_info(g)
     local ok_p,pp=pcall(g.get,aoi,'m_ProbePos')
     if ok_p and pp then probePos=read_vec3(g,pp) end
   end
-  local ok_am,am=pcall(g.invoke,worldType,'get_areaManager',{})
-  if ok_am and am then
-    local ok_as,as=pcall(g.get,am,'curAreaState')
-    if ok_as and as then
-      local ok1,v1=pcall(g.get,as,'_sceneId'); if ok1 and type(v1)=='number' then sceneId=v1 end
-      local ok2,v2=pcall(g.get,as,'_curAreaId'); if ok2 and type(v2)=='number' then areaId=v2 end
-      local ok3,v3=pcall(g.get,as,'_curSubAreaId'); if ok3 and type(v3)=='number' then subAreaId=v3 end
-    end
-  end
-  return mapId,probePos,sceneId,areaId,subAreaId
+  return mapId,probePos,mapId,0,0
 end
 
 local function lookup_server_info(g,worldMapId)
@@ -202,7 +195,7 @@ local function write_tracker_file(ctx)
 
   local lines={}
   lines[#lines+1]='============================================================'
-  lines[#lines+1]='  蓝色星原：当日闪光奇波自动追踪记录 (v0.3.2)'
+  lines[#lines+1]='  蓝色星原：当日闪光奇波自动追踪记录 (v0.3.3)'
   lines[#lines+1]=string.format('  闪光奇波: %d 只 (已抓 %d 只) | 已过滤头目: %d 个',shiny_total,caught_total,#boss_list)
   lines[#lines+1]='============================================================'
 
@@ -481,7 +474,7 @@ end
 function mod.on_start(ctx)
   worldType=nil;cursorType=nil;applied=false;records={}
   tracked={};tracked_order={};tracked_dirty=true
-  elapsed=0;ui_elapsed=0;last_status_msg=nil
+  elapsed=0;ui_elapsed=0;cursor_elapsed=0;last_cursor_vis=false;last_status_msg=nil
   overlay_env=nil;overlay_installed=false;overlay_visible=true;daily_loaded=false;current_day=nil;last_sync_sig=nil
   last_f9=false;last_lbtn=false;last_mkey=false;bigmap_active=false;bigmap_grace=0;has_memory_shiny=false;last_panel_pos=nil
   write_tracker_file(ctx)
@@ -531,26 +524,36 @@ function mod.on_tick(ctx,dt)
   if not ctx.world_ready() then
     bigmap_active=false
     bigmap_grace=0
+    last_cursor_vis=false
     return
   end
   local dts=math.min(dt,1)
   if bigmap_grace>0 then bigmap_grace=math.max(0,bigmap_grace-dts) end
 
-  -- 纯原生零 DoString 检测鼠标光标：无论按 M 还是点小地图打开大地图，光标一出现就自动激活大地图画圈
-  local cursorVis=is_cursor_visible(ctx.game)
-  if cursorVis and not bigmap_active then
-    bigmap_active=true
-    bigmap_grace=0.6
+  -- 每 0.4s 才查一次原生 Cursor.visible，仅在光标刚出现(false->true)时探测一次是否打开了大地图；
+  -- 若打开的是背包/活动/编队等非大地图界面，探测 1 次返回 false 后即彻底静默，0 重复 DoString
+  cursor_elapsed=cursor_elapsed+dts
+  if cursor_elapsed>=0.40 then
+    cursor_elapsed=0
+    local curVis=is_cursor_visible(ctx.game)
+    if curVis and not last_cursor_vis and not bigmap_active then
+      bigmap_active=true
+      bigmap_grace=0.6
+      ui_elapsed=0.25
+    elseif (not curVis) and bigmap_active and bigmap_grace<=0 then
+      bigmap_active=false
+    end
+    last_cursor_vis=curVis
   end
 
-  -- 按需驱动：仅在面板可见且(有未抓[记忆]闪光需要3D指路 或 大地图/光标激活)时才调用 tick；平时 0 DoString 零卡顿
+  -- 按需驱动：仅在面板可见且(有未抓[记忆]闪光需要3D指路 或 大地图激活)时才调用 tick；平时与非大地图界面 0 DoString
   if overlay_installed and overlay_env and overlay_visible and (has_memory_shiny or bigmap_active) then
     ui_elapsed=ui_elapsed+dts
-    local interval=bigmap_active and 0.30 or 0.22
+    local interval=bigmap_active and 0.35 or 0.25
     if ui_elapsed>=interval then
       ui_elapsed=0
       local ok_t,res_t=pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); return o and o.tick() or false','@AZML/kibo.overlay.tick')
-      if ok_t and res_t and res_t[1]==false and bigmap_active and bigmap_grace<=0 and (not cursorVis) then
+      if ok_t and res_t and res_t[1]==false and bigmap_active and bigmap_grace<=0 then
         bigmap_active=false
       end
     end
@@ -584,26 +587,40 @@ function mod.on_tick(ctx,dt)
 
   local mapId,probePos,sceneId,areaId,subAreaId=get_map_info(g)
   ensure_overlay(ctx,g)
-  local shiny_live,live_set=scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
-  sync_overlay_items(ctx,g,mapId,live_set,meters)
 
-  -- 检查当前地图是否还有未抓且处于[记忆]状态的闪光（决定是否需要开启3D标刷新）
-  local need3d=false
-  local hasAnyInMap=false
+  -- 统计当前地图已记录闪光与未打钩数量：若当前地图已有记录且已全部打钩，则停止目标扫描检测，彻底 0 负担
+  local map_total,map_uncaught=0,0
   for _,tid in ipairs(tracked_order) do
     local it=tracked[tid]
     if it and it.isShiny and it.mapId==mapId then
-      hasAnyInMap=true
-      if (not it.caught) and (not live_set[tid]) then
+      map_total=map_total+1
+      if not it.caught then map_uncaught=map_uncaught+1 end
+    end
+  end
+
+  local shiny_live,live_set=0,{}
+  if map_total==0 or map_uncaught>0 then
+    shiny_live,live_set=scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
+  end
+  sync_overlay_items(ctx,g,mapId,live_set,meters)
+
+  -- 检查当前地图是否还有未抓闪光（全部打钩抓完后跑图 0 DoString、0 扫描）
+  local need3d=false
+  local hasUncaughtInMap=false
+  for _,tid in ipairs(tracked_order) do
+    local it=tracked[tid]
+    if it and it.isShiny and it.mapId==mapId and (not it.caught) then
+      hasUncaughtInMap=true
+      if not live_set[tid] then
         need3d=true
       end
     end
   end
   has_memory_shiny=need3d
 
-  -- 仅当当前地图有闪光且玩家移动超过 6 米时才刷新一次面板距离（平时原地不动 0 调用）
-  if hasAnyInMap and probePos and overlay_installed and overlay_env and (not bigmap_active) then
-    local moved=(not last_panel_pos) or (calc_dist(last_panel_pos,probePos) or 0)>=6.0
+  -- 仅当面板可见、当前地图还有未抓闪光且玩家移动超过 10 米时才刷新一次面板距离；全抓完或 F9 隐藏后 0 调用
+  if overlay_visible and hasUncaughtInMap and probePos and overlay_installed and overlay_env and (not bigmap_active) then
+    local moved=(not last_panel_pos) or (calc_dist(last_panel_pos,probePos) or 0)>=10.0
     if moved then
       last_panel_pos={x=probePos.x,y=probePos.y,z=probePos.z}
       pcall(bridge.execute,g,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); if o then o.refreshPanel() end','@AZML/kibo.overlay.ref')
