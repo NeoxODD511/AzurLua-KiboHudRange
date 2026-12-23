@@ -114,30 +114,34 @@ local function getSpecialStarSprite()
   return nil
 end
 
--- 程序化生成一个蓝紫星彩发光范围圈贴图（呼应原版闪光奇波色调，零外部资源依赖）
+-- 程序化生成一个高对比明亮荧光范围圈贴图（亮金外描边+高亮洋红主环+亮粉光晕，绿/蓝/黄地形均一眼夺目）
 local function getCircleSprite()
   if alive(state.circleSprite) then return state.circleSprite end
-  local sz=32
+  local sz=48
   local ok,tex=pcall(function() return U.Texture2D(sz,sz,U.TextureFormat.RGBA32,false) end)
   if not ok or not tex then return nil end
   local half=sz*0.5
   local outerR=half-1.0
-  local innerR=half-3.5
-  local cBorder=U.Color(0.68,0.48,1.0,0.96)
-  local cFill=U.Color(0.55,0.38,1.0,0.28)
-  local cCenter=U.Color(1.0,0.90,0.35,0.98)
+  local midR=half-3.2
+  local innerR=half-6.2
+  local cRim=U.Color(1.0,0.96,0.22,1.0)
+  local cBorder=U.Color(1.0,0.16,0.68,1.0)
+  local cFill=U.Color(1.0,0.45,0.88,0.42)
+  local cCenter=U.Color(1.0,0.98,0.45,1.0)
   local cClear=U.Color(0,0,0,0)
   for y=0,sz-1 do
     for x=0,sz-1 do
       local dx=(x+0.5)-half
       local dy=(y+0.5)-half
       local d=math.sqrt(dx*dx+dy*dy)
-      if d<=2.2 then
+      if d<=3.2 then
         tex:SetPixel(x,y,cCenter)
       elseif d<=innerR then
         tex:SetPixel(x,y,cFill)
-      elseif d<=outerR then
+      elseif d<=midR then
         tex:SetPixel(x,y,cBorder)
+      elseif d<=outerR then
+        tex:SetPixel(x,y,cRim)
       else
         tex:SetPixel(x,y,cClear)
       end
@@ -580,7 +584,7 @@ local function updateBigMapMarkers(bigMapOpen,page)
           local rt=go:AddComponent(typeof(U.RectTransform))
           rt.anchorMin=U.Vector2(0.5,0.5); rt.anchorMax=U.Vector2(0.5,0.5)
           rt.pivot=U.Vector2(0.5,0.5)
-          rt.sizeDelta=U.Vector2(68,68)
+          rt.sizeDelta=U.Vector2(84,84)
 
           local img=go:AddComponent(typeof(UI.Image))
           img.sprite=sp
@@ -592,22 +596,32 @@ local function updateBigMapMarkers(bigMapOpen,page)
             local srt=sGo:AddComponent(typeof(U.RectTransform))
             srt.anchorMin=U.Vector2(0.5,0.5); srt.anchorMax=U.Vector2(0.5,0.5)
             srt.pivot=U.Vector2(0.5,0.5)
-            srt.sizeDelta=U.Vector2(34,34)
+            srt.sizeDelta=U.Vector2(38,38)
             local simg=sGo:AddComponent(typeof(UI.Image))
             simg.sprite=starSp
+            simg.color=U.Color(1.0,0.98,0.60,1.0)
             simg.raycastTarget=false
           end
 
+          local tBgGo=U.GameObject('LabelBg')
+          tBgGo.transform:SetParent(go.transform,false)
+          local tbrt=tBgGo:AddComponent(typeof(U.RectTransform))
+          tbrt.anchorMin=U.Vector2(0.5,1); tbrt.anchorMax=U.Vector2(0.5,1)
+          tbrt.pivot=U.Vector2(0.5,0)
+          tbrt.anchoredPosition=U.Vector2(0,5)
+          tbrt.sizeDelta=U.Vector2(150,28)
+          local tbg=tBgGo:AddComponent(typeof(UI.Image))
+          tbg.color=U.Color(0.06,0.03,0.14,0.82)
+          tbg.raycastTarget=false
+
           local tGo=U.GameObject('Label')
-          tGo.transform:SetParent(go.transform,false)
+          tGo.transform:SetParent(tBgGo.transform,false)
           local trt=tGo:AddComponent(typeof(U.RectTransform))
-          trt.anchorMin=U.Vector2(0.5,1); trt.anchorMax=U.Vector2(0.5,1)
-          trt.pivot=U.Vector2(0.5,0)
-          trt.anchoredPosition=U.Vector2(0,4)
-          trt.sizeDelta=U.Vector2(180,26)
+          trt.anchorMin=U.Vector2(0,0); trt.anchorMax=U.Vector2(1,1)
+          trt.offsetMin=U.Vector2(4,0); trt.offsetMax=U.Vector2(-4,0)
           local lbl=tGo:AddComponent(typeof(TMPro.TextMeshProUGUI))
           if font then lbl.font=font end
-          lbl.fontSize=19; lbl.raycastTarget=false
+          lbl.fontSize=21; lbl.raycastTarget=false
           lbl.richText=true; lbl.enableWordWrapping=false
           lbl.alignment=TMPro.TextAlignmentOptions.Center
 
@@ -616,7 +630,8 @@ local function updateBigMapMarkers(bigMapOpen,page)
         end
         mk.rt.anchoredPosition=U.Vector2(lp.x,lp.y)
         mk.rt.localScale=U.Vector3(invScale,invScale,1)
-        local ltxt=string.format('<color=#E9D5FF><b>★ %s</b></color>',it.name)
+        mk.go.transform:SetAsLastSibling()
+        local ltxt=string.format('<color=#FFF04D><b>★ %s</b></color>',it.name)
         if mk.lastTxt~=ltxt then mk.lastTxt=ltxt; mk.lbl.text=ltxt end
         if not mk.go.activeSelf then mk.go:SetActive(true) end
       end

@@ -3,6 +3,7 @@ local overlay_src=require('overlay')
 
 local mod={manages_status=true}
 local worldType
+local cursorType
 local applied=false
 local records={}
 local tracked={}
@@ -21,6 +22,7 @@ local last_f9=false
 local last_lbtn=false
 local last_mkey=false
 local bigmap_active=false
+local bigmap_grace=0
 local has_memory_shiny=false
 local last_panel_pos=nil
 
@@ -29,6 +31,13 @@ local VK_LBUTTON=0x01
 local VK_MENU=0x12
 local VK_M=0x4D
 local VK_ESCAPE=0x1B
+
+local function is_cursor_visible(g)
+  cursorType=cursorType or g.find('UnityEngine','Cursor')
+  if not cursorType then return false end
+  local ok,v=pcall(g.invoke,cursorType,'get_visible',{})
+  return ok and v==true
+end
 
 local MAP_NAMES={
   [100]='图1·新芽森林',
@@ -193,7 +202,7 @@ local function write_tracker_file(ctx)
 
   local lines={}
   lines[#lines+1]='============================================================'
-  lines[#lines+1]='  蓝色星原：当日闪光奇波自动追踪记录 (v0.3.0)'
+  lines[#lines+1]='  蓝色星原：当日闪光奇波自动追踪记录 (v0.3.2)'
   lines[#lines+1]=string.format('  闪光奇波: %d 只 (已抓 %d 只) | 已过滤头目: %d 个',shiny_total,caught_total,#boss_list)
   lines[#lines+1]='============================================================'
 
@@ -470,11 +479,11 @@ local function scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
 end
 
 function mod.on_start(ctx)
-  worldType=nil;applied=false;records={}
+  worldType=nil;cursorType=nil;applied=false;records={}
   tracked={};tracked_order={};tracked_dirty=true
   elapsed=0;ui_elapsed=0;last_status_msg=nil
   overlay_env=nil;overlay_installed=false;overlay_visible=true;daily_loaded=false;current_day=nil;last_sync_sig=nil
-  last_f9=false;last_lbtn=false;last_mkey=false;bigmap_active=false;has_memory_shiny=false;last_panel_pos=nil
+  last_f9=false;last_lbtn=false;last_mkey=false;bigmap_active=false;bigmap_grace=0;has_memory_shiny=false;last_panel_pos=nil
   write_tracker_file(ctx)
 end
 
@@ -487,22 +496,24 @@ function mod.on_tick(ctx,dt)
     end
     last_f9=down
 
-    -- 按 M 开关大地图时才激活大地图刷新，平时 0 轮询
+    -- 按 M 开关大地图时给予 2.0 秒宽限期，避免大地图异步加载尚未就绪时被误判关闭
     local mdown=ctx.key_down and ctx.key_down(VK_M)==true or false
     if mdown and not last_mkey then
-      bigmap_active=not bigmap_active
-      ui_elapsed=1.0
+      bigmap_active=true
+      bigmap_grace=2.0
+      ui_elapsed=0.30
     end
     last_mkey=mdown
     if bigmap_active and ctx.key_down and ctx.key_down(VK_ESCAPE)==true then
       bigmap_active=false
+      bigmap_grace=0
     end
 
-    -- 仅在按住 Alt 或大地图打开时才响应左键打钩，平时战斗狂点左键 0 DoString 开销
+    -- 仅在光标可见（按住 Alt 或打开大地图等 UI 界面）时响应左键打钩，平时战斗狂点左键 0 DoString 开销
     local ldown=ctx.key_down and ctx.key_down(VK_LBUTTON)==true or false
     if ldown and not last_lbtn then
       local altDown=ctx.key_down and ctx.key_down(VK_MENU)==true or false
-      if altDown or bigmap_active then
+      if altDown or bigmap_active or is_cursor_visible(ctx.game) then
         local ok_c,res_c=pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); return o and o.handleClick() or false','@AZML/kibo.overlay.clk')
         if ok_c and res_c and res_c[1]==true then
           poll_caught_changes(ctx,ctx.game)
@@ -519,18 +530,27 @@ function mod.on_tick(ctx,dt)
 
   if not ctx.world_ready() then
     bigmap_active=false
+    bigmap_grace=0
     return
   end
   local dts=math.min(dt,1)
+  if bigmap_grace>0 then bigmap_grace=math.max(0,bigmap_grace-dts) end
 
-  -- 按需驱动：仅在面板可见且(有未抓[记忆]闪光需要3D指路 或 大地图打开)时才调用 tick；平时 0 DoString 零卡顿
+  -- 纯原生零 DoString 检测鼠标光标：无论按 M 还是点小地图打开大地图，光标一出现就自动激活大地图画圈
+  local cursorVis=is_cursor_visible(ctx.game)
+  if cursorVis and not bigmap_active then
+    bigmap_active=true
+    bigmap_grace=0.6
+  end
+
+  -- 按需驱动：仅在面板可见且(有未抓[记忆]闪光需要3D指路 或 大地图/光标激活)时才调用 tick；平时 0 DoString 零卡顿
   if overlay_installed and overlay_env and overlay_visible and (has_memory_shiny or bigmap_active) then
     ui_elapsed=ui_elapsed+dts
-    local interval=bigmap_active and 0.35 or 0.22
+    local interval=bigmap_active and 0.30 or 0.22
     if ui_elapsed>=interval then
       ui_elapsed=0
       local ok_t,res_t=pcall(bridge.execute,ctx.game,overlay_env,'local o=rawget(_G,"__AZURLUA_KIBO_OVERLAY"); return o and o.tick() or false','@AZML/kibo.overlay.tick')
-      if ok_t and res_t and res_t[1]==false and bigmap_active then
+      if ok_t and res_t and res_t[1]==false and bigmap_active and bigmap_grace<=0 and (not cursorVis) then
         bigmap_active=false
       end
     end
