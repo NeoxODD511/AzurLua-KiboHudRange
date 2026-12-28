@@ -101,20 +101,24 @@ local function get_map_info(g)
 end
 
 local function lookup_server_info(g,worldMapId)
-  local pos,specialType,colorfulId,srvMapId,hasSrv=nil,nil,nil,nil,false
+  local pos,specialType,colorfulId,srvMapId,hasSrv,isActive,isComplete=nil,nil,nil,nil,false,true,false
   local ok_s,svc=pcall(g.invoke,worldType,'get_service',{})
-  if not ok_s or not svc then return pos,specialType,colorfulId,srvMapId,hasSrv end
+  if not ok_s or not svc then return pos,specialType,colorfulId,srvMapId,hasSrv,isActive,isComplete end
   local ok_m,ms=pcall(g.get,svc,'map')
-  if not ok_m or not ms then return pos,specialType,colorfulId,srvMapId,hasSrv end
+  if not ok_m or not ms then return pos,specialType,colorfulId,srvMapId,hasSrv,isActive,isComplete end
   local ok_srv,srv=pcall(g.get,ms,'m_Server')
-  if not ok_srv or not srv then return pos,specialType,colorfulId,srvMapId,hasSrv end
+  if not ok_srv or not srv then return pos,specialType,colorfulId,srvMapId,hasSrv,isActive,isComplete end
   local ok_osd,osd=pcall(g.get,srv,'m_ObjectServerDatas')
-  if not ok_osd or not osd then return pos,specialType,colorfulId,srvMapId,hasSrv end
+  if not ok_osd or not osd then return pos,specialType,colorfulId,srvMapId,hasSrv,isActive,isComplete end
   local ok_has,has=pcall(g.invoke,osd,'ContainsKey',{'System.Int32'},worldMapId)
-  if not ok_has or has~=true then return pos,specialType,colorfulId,srvMapId,hasSrv end
+  if not ok_has or has~=true then return pos,specialType,colorfulId,srvMapId,hasSrv,isActive,isComplete end
   local ok_item,item=pcall(g.invoke,osd,'get_Item',{'System.Int32'},worldMapId)
-  if not ok_item or not item then return pos,specialType,colorfulId,srvMapId,hasSrv end
+  if not ok_item or not item then return pos,specialType,colorfulId,srvMapId,hasSrv,isActive,isComplete end
   hasSrv=true
+  local ok_act,act=pcall(g.get,item,'active')
+  if ok_act and type(act)=='boolean' then isActive=act end
+  local ok_cmp,cmp=pcall(g.get,item,'complete')
+  if ok_cmp and type(cmp)=='boolean' then isComplete=cmp end
   local ok_mid,mid=pcall(g.get,item,'mapId')
   if ok_mid and type(mid)=='number' and mid>0 then srvMapId=mid end
   local ok_hb,hb=pcall(g.get,item,'hasBornPositionSet')
@@ -133,7 +137,7 @@ local function lookup_server_info(g,worldMapId)
       if ok_sm and type(sm)=='number' and sm>0 then srvMapId=sm end
     end
   end
-  return pos,specialType,colorfulId,srvMapId,hasSrv
+  return pos,specialType,colorfulId,srvMapId,hasSrv,isActive,isComplete
 end
 
 local function exists_in_other_map(wmId,curMapId)
@@ -208,7 +212,7 @@ local function write_tracker_file(ctx)
 
   local lines={}
   lines[#lines+1]='============================================================'
-  lines[#lines+1]='  蓝色星原：当日闪光奇波自动追踪记录 (v0.3.4)'
+  lines[#lines+1]='  蓝色星原：当日闪光奇波自动追踪记录 (v0.3.5)'
   lines[#lines+1]=string.format('  闪光奇波: %d 只 (已抓 %d 只) | 已过滤头目: %d 个',shiny_total,caught_total,#boss_list)
   lines[#lines+1]='============================================================'
 
@@ -415,15 +419,19 @@ local function scan_targets(ctx,g,m,mapId,probePos,sceneId,areaId,subAreaId)
       local ok_k,wmId=pcall(g.invoke,kv,'get_Key',{})
       local ok_v,tgt=pcall(g.invoke,kv,'get_Value',{})
       if ok_k and wmId and ok_v and tgt then
-        local srvPos,sType,cId,srvMapId,hasSrv=lookup_server_info(g,wmId)
+        local srvPos,sType,cId,srvMapId,hasSrv,isActive,isComplete=lookup_server_info(g,wmId)
         local realMapId=(srvMapId and srvMapId>0) and srvMapId or mapId
-        -- 三重防跨图串台：1) srvMapId 必须匹配当前 mapId；2) 当前图服务端对象表必须存在该 wmId；3) 已归属其他地图的 wmId 禁止重复写入
+        -- 四重过滤：1) srvMapId 匹配当前 mapId；2) 当前图服务端对象表存在该 wmId；3) 未跨图重复；4) 必须 active=true 且 complete=false（拦死历史失效/已完成奇波组）
         local crossMap=(srvMapId and srvMapId>0 and mapId>0 and srvMapId~=mapId)
         local ghostFromPrev=(not hasSrv) or exists_in_other_map(wmId,realMapId)
-        if (not crossMap) and (not ghostFromPrev) then
+        local inactiveOrDone=(isActive==false) or (isComplete==true)
+        if (not crossMap) and (not ghostFromPrev) and (not inactiveOrDone) then
           local tid=tostring(realMapId)..':'..tostring(wmId)
           local isShiny,briefId=classify_target(g,wmId)
-          if sType~=nil and sType>0 then isShiny=true end
+          -- 严格判定真闪光：SpecialType>0 或 ColorfulId>0 才算真闪光；SpecialType==0 且 ColorfulId==0 的绿色问号(?)与头目全部过滤
+          if sType~=nil then
+            isShiny=(sType>0) or (cId~=nil and cId>0)
+          end
           if isShiny then
             shiny_live=shiny_live+1
             live_set[tid]=true
